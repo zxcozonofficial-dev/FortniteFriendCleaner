@@ -39,7 +39,8 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/FortniteFriendCleaner.exe dist/
           $hash = (Get-FileHash dist/FortniteFriendCleaner.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  FortniteFriendCleaner.exe" | Out-File -Encoding ascii dist/FortniteFriendCleaner.exe.sha256
+          # LF line ending so `sha256sum -c` works too.
+          [IO.File]::WriteAllText("$PWD/dist/FortniteFriendCleaner.exe.sha256", "$hash  FortniteFriendCleaner.exe`n")
           Get-Content dist/FortniteFriendCleaner.exe.sha256
 
       - uses: actions/upload-artifact@v4
