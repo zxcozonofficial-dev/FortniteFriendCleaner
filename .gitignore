@@ -1,0 +1,8 @@
+/target/
+/backups/
+whitelist.json
+HANDOFF.md
+*.exe
+*.tmp
+settings.json
+/dist/
