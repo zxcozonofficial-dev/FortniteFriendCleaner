@@ -886,12 +886,18 @@ pub fn custom_title_bar<R>(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
-                        // Mini avatar: the player's initial on a white disc that pops in on sign-in.
+                        // Waving hand: pops in on sign-in, waves then and on every hover.
                         let (av_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::hover());
                         let c = av_rect.center();
+                        let ctx = ui.ctx().clone();
+                        let now = ui.input(|i| i.time);
+                        let wave_id = ui.id().with("hi_wave");
+                        let (prev_conn, prev_hover, wave_start): (bool, bool, f64) = ctx
+                            .data(|d| d.get_temp(wave_id))
+                            .unwrap_or((false, false, f64::NEG_INFINITY));
                         let on = anim::tween(
-                            ui.ctx(),
+                            &ctx,
                             ui.id().with("avatar_on"),
                             if connected { 1.0 } else { 0.0 },
                             0.45,
@@ -914,21 +920,22 @@ pub fn custom_title_bar<R>(
                             );
                         }
                         if on > 0.01 {
-                            let initial: String = status_text
-                                .chars()
-                                .find(|ch| ch.is_alphanumeric())
-                                .map(|ch| ch.to_uppercase().collect())
-                                .unwrap_or_else(|| "·".into());
-                            p.circle_filled(c, 8.5 * on, TEXT_WHITE);
-                            p.text(
-                                c + Vec2::new(0.0, 0.5),
-                                egui::Align2::CENTER_CENTER,
-                                initial,
-                                FontId::new(
-                                    10.5 * on.clamp(0.0, 1.2),
-                                    FontFamily::Name("semibold".into()),
-                                ),
-                                INVERTED_FG,
+                            // Damped wiggle around the wrist: ~3 waves over 1.3 s.
+                            let wt = (now - wave_start) as f32;
+                            let angle = if (0.0..1.3).contains(&wt) {
+                                ctx.request_repaint();
+                                let decay = 1.0 - anim::ease_in_cubic(wt / 1.3);
+                                (wt * 15.0).sin() * 0.42 * decay
+                            } else {
+                                0.0
+                            };
+                            paint_wave_hand(
+                                p,
+                                c,
+                                19.0 * on.min(1.15),
+                                angle - 0.12,
+                                angle,
+                                TEXT_WHITE,
                             );
                         }
                         if busy {
@@ -979,6 +986,16 @@ pub fn custom_title_bar<R>(
                             );
                         }
                         ui.add(egui::Label::new(job).selectable(false).truncate());
+                        let hovered = ui.rect_contains_pointer(ui.min_rect());
+                        let restart = connected
+                            && ((!prev_conn)
+                                || (hovered && !prev_hover && (now - wave_start) > 0.6));
+                        let start = if restart {
+                            now + if prev_conn { 0.0 } else { 0.25 }
+                        } else {
+                            wave_start
+                        };
+                        ctx.data_mut(|d| d.insert_temp(wave_id, (connected, hovered, start)));
                     });
                 });
 
@@ -1168,4 +1185,64 @@ pub fn paint_spinner(ui: &mut Ui, size: f32) {
     ui.painter()
         .add(egui::Shape::line(pts, Stroke::new(2.0_f32, TEXT_WHITE)));
     ui.ctx().request_repaint();
+}
+
+/// A small waving hand ("hi!"), drawn from shapes so it stays crisp and monochrome.
+/// `size` is the full height; the hand rotates by `angle` (radians) around the wrist.
+pub fn paint_wave_hand(
+    p: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    angle: f32,
+    motion: f32,
+    color: Color32,
+) {
+    let u = size / 16.0;
+    let pivot = center + Vec2::new(0.0, 6.5 * u);
+    let (sin, cos) = angle.sin_cos();
+    let tf = |x: f32, y: f32| -> Pos2 {
+        let v = Vec2::new(x * u, y * u) + (center - pivot);
+        pivot + Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+    };
+    let finger = |x0: f32, y0: f32, x1: f32, y1: f32, w: f32| {
+        let (a, b) = (tf(x0, y0), tf(x1, y1));
+        p.line_segment([a, b], Stroke::new(w * u, color));
+        p.circle_filled(a, w * u * 0.5, color);
+        p.circle_filled(b, w * u * 0.5, color);
+    };
+    // Palm (rounded via thick strokes on a filled core).
+    let palm = [
+        tf(-3.4, 0.2),
+        tf(3.4, 0.2),
+        tf(3.0, 4.0),
+        tf(1.5, 6.0),
+        tf(-1.7, 6.0),
+        tf(-3.4, 3.6),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        palm.to_vec(),
+        color,
+        Stroke::new(1.2 * u, color),
+    ));
+    // Fingers, fanned with gaps so they read at small sizes.
+    finger(-2.9, 0.2, -4.3, -4.6, 1.55);
+    finger(-1.0, -0.2, -1.4, -6.4, 1.6);
+    finger(1.0, -0.2, 1.3, -6.2, 1.6);
+    finger(2.9, 0.4, 4.0, -4.0, 1.5);
+    // Thumb.
+    finger(-3.3, 3.0, -6.4, 0.9, 1.6);
+    // Motion ticks next to the fingertips when the hand is tilted.
+    let tilt = motion.abs().min(0.45) / 0.45;
+    if tilt > 0.05 {
+        let side = if angle > 0.0 { 1.0 } else { -1.0 };
+        let base = center + Vec2::new(side * 7.8 * u, -5.0 * u);
+        let tick = color.gamma_multiply(0.75 * tilt);
+        for k in 0..2 {
+            let o = Vec2::new(side * k as f32 * 1.8 * u, k as f32 * 2.6 * u);
+            p.line_segment(
+                [base + o, base + o + Vec2::new(side * 1.8 * u, -1.0 * u)],
+                Stroke::new(1.1_f32, tick),
+            );
+        }
+    }
 }
