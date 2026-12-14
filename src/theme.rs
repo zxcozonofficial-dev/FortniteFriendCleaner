@@ -886,57 +886,99 @@ pub fn custom_title_bar<R>(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        let c = dot_rect.center();
+                        // Mini avatar: the player's initial on a white disc that pops in on sign-in.
+                        let (av_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        let c = av_rect.center();
                         let on = anim::tween(
                             ui.ctx(),
-                            ui.id().with("dot_on"),
+                            ui.id().with("avatar_on"),
                             if connected { 1.0 } else { 0.0 },
-                            0.35,
+                            0.45,
                             anim::ease_out_back,
                         );
-                        if busy {
-                            // Soft expanding ring while something is in flight.
-                            let t = (ui.input(|i| i.time) as f32 * 1.1).fract();
-                            ui.painter().circle_stroke(
-                                c,
-                                3.5 + 6.0 * anim::ease_out_cubic(t),
-                                Stroke::new(
-                                    1.2_f32,
-                                    Color32::from_white_alpha(((1.0 - t) * 140.0) as u8),
-                                ),
-                            );
-                            ui.ctx().request_repaint();
-                        }
+                        let p = ui.painter();
                         if on < 0.99 {
-                            ui.painter().circle_stroke(
+                            let off = (1.0 - on).clamp(0.0, 1.0);
+                            p.circle_stroke(
                                 c,
-                                3.0,
-                                Stroke::new(1.2_f32, TEXT_MUTED.gamma_multiply(1.0 - on.min(1.0))),
+                                7.5,
+                                Stroke::new(1.0_f32, TEXT_MUTED.gamma_multiply(off)),
+                            );
+                            p.text(
+                                c,
+                                egui::Align2::CENTER_CENTER,
+                                "?",
+                                FontId::proportional(10.0),
+                                TEXT_MUTED.gamma_multiply(off),
                             );
                         }
                         if on > 0.01 {
-                            ui.painter().circle_filled(
-                                c,
-                                5.5 * on,
-                                Color32::from_white_alpha((28.0 * on.min(1.0)) as u8),
+                            let initial: String = status_text
+                                .chars()
+                                .find(|ch| ch.is_alphanumeric())
+                                .map(|ch| ch.to_uppercase().collect())
+                                .unwrap_or_else(|| "·".into());
+                            p.circle_filled(c, 8.5 * on, TEXT_WHITE);
+                            p.text(
+                                c + Vec2::new(0.0, 0.5),
+                                egui::Align2::CENTER_CENTER,
+                                initial,
+                                FontId::new(
+                                    10.5 * on.clamp(0.0, 1.2),
+                                    FontFamily::Name("semibold".into()),
+                                ),
+                                INVERTED_FG,
                             );
-                            ui.painter().circle_filled(c, 3.3 * on, TEXT_WHITE);
                         }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status_text)
-                                    .color(if connected {
-                                        TEXT_WHITE
-                                    } else {
-                                        TEXT_SECONDARY
-                                    })
-                                    .size(12.0),
-                            )
-                            .selectable(false)
-                            .truncate(),
-                        );
+                        if busy {
+                            // Orbiting arc around the avatar while something is in flight.
+                            let t = ui.input(|i| i.time) as f32 * 4.2;
+                            let pts: Vec<Pos2> = (0..=16)
+                                .map(|k| {
+                                    let a = t + k as f32 / 16.0 * 1.9;
+                                    c + Vec2::angled(a) * 11.0
+                                })
+                                .collect();
+                            p.add(egui::Shape::line(
+                                pts,
+                                Stroke::new(1.4_f32, Color32::from_white_alpha(190)),
+                            ));
+                            ui.ctx().request_repaint();
+                        }
+
+                        let mut job = egui::text::LayoutJob::default();
+                        let fmt =
+                            |size: f32, family: FontFamily, color: Color32| egui::TextFormat {
+                                font_id: FontId::new(size, family),
+                                color,
+                                valign: egui::Align::Center,
+                                ..Default::default()
+                            };
+                        if connected {
+                            job.append(
+                                "hi, ",
+                                0.0,
+                                fmt(12.0, FontFamily::Proportional, TEXT_SECONDARY),
+                            );
+                            job.append(
+                                status_text,
+                                0.0,
+                                fmt(12.0, FontFamily::Name("semibold".into()), TEXT_WHITE),
+                            );
+                            job.append(
+                                "!",
+                                0.0,
+                                fmt(12.0, FontFamily::Proportional, TEXT_SECONDARY),
+                            );
+                        } else {
+                            job.append(
+                                status_text,
+                                0.0,
+                                fmt(12.0, FontFamily::Proportional, TEXT_SECONDARY),
+                            );
+                        }
+                        ui.add(egui::Label::new(job).selectable(false).truncate());
                     });
                 });
 

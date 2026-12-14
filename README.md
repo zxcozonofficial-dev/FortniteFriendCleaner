@@ -35,7 +35,7 @@ remove hundreds at once while keeping the people you care about.
 - **Filters:** `0 mutual`, `> 1 year` old, protected or unprotected, plus search across
   Epic name, alias, PSN / Xbox / Switch / Steam names and account ID.
 - **Protection:** lock anyone you want to keep. Starred favorites are protected
-  automatically. Protected accounts can never be queued.
+  automatically. Protected accounts are pinned to the top of the list and can never be queued.
 - **Quick selection:** click rows to queue them, **Shift-click** to queue a whole range,
   **Ctrl+A** to queue everything shown, and **Protect** to whitelist the whole queue at once.
 - **Dry run:** simulate a removal first. Nothing is sent to Epic.

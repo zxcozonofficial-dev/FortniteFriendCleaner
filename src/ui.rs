@@ -535,7 +535,11 @@ impl CleanerApp {
                 SortColumn::AccountId => ea.account_id.cmp(&eb.account_id),
             };
             let final_ord = if asc { ord } else { ord.reverse() };
-            final_ord.then_with(|| ea.account_id.cmp(&eb.account_id))
+            // Protected / favorite accounts are always pinned to the top, whatever the sort.
+            prot_b
+                .cmp(&prot_a)
+                .then(final_ord)
+                .then_with(|| ea.account_id.cmp(&eb.account_id))
         });
 
         self.visible_indices = indices;
@@ -1764,13 +1768,8 @@ impl CleanerApp {
                 self.anchor_pos = Some(pos);
             }
             self.save_whitelist();
-            if matches!(
-                self.quick_filter,
-                QuickFilter::ProtectedOnly | QuickFilter::UnprotectedOnly
-            ) || self.sort_col == SortColumn::Protected
-            {
-                self.view_dirty = true;
-            }
+            // Protected rows are pinned to the top, so the order changes.
+            self.view_dirty = true;
         }
         if let Some(aid) = copied_id {
             ctx.copy_text(aid.clone());
