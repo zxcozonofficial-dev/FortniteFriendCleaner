@@ -160,6 +160,32 @@ pub fn parse_retry_after(headers: &HeaderMap, default_secs: f64) -> f64 {
         .unwrap_or(default_secs)
 }
 
+/// Epic's throttling errors say how long to wait, e.g. `errors.com.epicgames.common.throttled`
+/// with `messageVars: ["47"]` or "... please try again in 47 second(s).". Returns seconds.
+pub fn parse_throttle_wait(body: &str) -> Option<f64> {
+    let json: Value = serde_json::from_str(body).ok()?;
+    let from_vars = json
+        .get("messageVars")
+        .and_then(|v| v.as_array())
+        .and_then(|vars| {
+            vars.iter()
+                .find_map(|v| v.as_str()?.trim().parse::<f64>().ok())
+        });
+    let from_msg = || {
+        let msg = json.get("errorMessage")?.as_str()?;
+        let idx = msg.find(" in ")?;
+        msg[idx + 4..]
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()
+    };
+    from_vars
+        .or_else(from_msg)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| s.clamp(1.0, 300.0))
+}
+
 pub fn parse_external_names(account_payload: &Value) -> Vec<String> {
     let Some(ext_map) = account_payload
         .get("externalAuths")
@@ -268,6 +294,21 @@ pub fn enrich_entries_with_accounts(
     }
 }
 
+/// Long-lived sign-in credential issued by Epic's `deviceAuth` endpoint.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeviceAuth {
+    pub account_id: String,
+    pub device_id: String,
+    pub secret: String,
+}
+
+impl EpicApiError {
+    /// True when Epic rejected the credential itself (as opposed to a network / server hiccup).
+    pub fn is_auth_rejected(&self) -> bool {
+        matches!(self.status_code, Some(400 | 401 | 403 | 404))
+    }
+}
+
 #[derive(Clone)]
 pub struct EpicFriendsClient {
     basic_auth: String,
@@ -370,7 +411,17 @@ impl EpicFriendsClient {
 
             let status = resp.status().as_u16();
             if status == 429 && attempt < max_retries {
-                let wait_secs = parse_retry_after(resp.headers(), 5.0);
+                // Wait exactly as long as Epic says (header or error body). Without a hint,
+                // back off exponentially instead of re-hitting the limit every few seconds.
+                let headers = resp.headers().clone();
+                let body = resp.text().unwrap_or_default();
+                let fallback = (5.0 * 2f64.powi(attempt as i32 - 1)).min(60.0);
+                let hinted = parse_retry_after(&headers, -1.0);
+                let wait_secs = if hinted > 0.0 {
+                    hinted
+                } else {
+                    parse_throttle_wait(&body).unwrap_or(fallback)
+                } + 0.5;
                 on_rate_limit(wait_secs, attempt);
                 thread::sleep(Duration::from_secs_f64(wait_secs));
                 continue;
@@ -685,8 +736,93 @@ impl EpicFriendsClient {
         );
         let bearer = format!("bearer {}", session.access_token);
         let _ =
-            self.send_with_retry(Method::DELETE, &url, &bearer, None, None, 5, on_rate_limit)?;
+            self.send_with_retry(Method::DELETE, &url, &bearer, None, None, 10, on_rate_limit)?;
         Ok(())
+    }
+
+    /// Creates a long-lived "device auth" credential for this account, so the app can sign in
+    /// again after a restart without the browser. Revoked by `delete_device_auth` on sign-out.
+    pub fn create_device_auth(&self, session: &AuthSession) -> Result<DeviceAuth, EpicApiError> {
+        let url = format!(
+            "{ACCOUNT_SERVICE_BASE}/account/api/public/account/{}/deviceAuth",
+            session.account_id
+        );
+        let bearer = format!("bearer {}", session.access_token);
+        let resp = self
+            .http
+            .post(&url)
+            .header(AUTHORIZATION, bearer)
+            .header(CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .map_err(|e| EpicApiError {
+                message: format!("Network error: {e}"),
+                status_code: None,
+                error_code: None,
+            })?;
+        if !resp.status().is_success() {
+            return Err(Self::map_error_response(resp));
+        }
+        let json: Value = resp.json().map_err(|e| EpicApiError {
+            message: format!("Invalid deviceAuth JSON: {e}"),
+            status_code: None,
+            error_code: None,
+        })?;
+        let field = |k: &str| {
+            json.get(k)
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .ok_or_else(|| EpicApiError {
+                    message: format!("Missing '{k}' in deviceAuth response"),
+                    status_code: None,
+                    error_code: None,
+                })
+        };
+        Ok(DeviceAuth {
+            account_id: field("accountId")?,
+            device_id: field("deviceId")?,
+            secret: field("secret")?,
+        })
+    }
+
+    /// Signs in with a saved device auth (`grant_type=device_auth`).
+    pub fn login_with_device_auth(&self, da: &DeviceAuth) -> Result<AuthSession, EpicApiError> {
+        let token_url = format!("{ACCOUNT_SERVICE_BASE}/account/api/oauth/token");
+        let basic = format!("basic {}", self.basic_auth);
+        let resp = self.send_with_retry(
+            Method::POST,
+            &token_url,
+            &basic,
+            Some(&[
+                ("grant_type", "device_auth"),
+                ("account_id", da.account_id.as_str()),
+                ("device_id", da.device_id.as_str()),
+                ("secret", da.secret.as_str()),
+            ]),
+            None,
+            3,
+            |_, _| {},
+        )?;
+        let json: Value = resp.json().map_err(|e| EpicApiError {
+            message: format!("Invalid OAuth token JSON: {e}"),
+            status_code: None,
+            error_code: None,
+        })?;
+        Self::parse_session(&json)
+    }
+
+    /// Revokes a device auth on Epic's side (best effort).
+    pub fn delete_device_auth(&self, session: &AuthSession, device_id: &str) {
+        let url = format!(
+            "{ACCOUNT_SERVICE_BASE}/account/api/public/account/{}/deviceAuth/{device_id}",
+            session.account_id
+        );
+        let _ = self
+            .http
+            .delete(&url)
+            .header(AUTHORIZATION, format!("bearer {}", session.access_token))
+            .timeout(Duration::from_secs(8))
+            .send();
     }
 
     /// Sends (or accepts) a friend request: `POST /friends/api/v1/{me}/friends/{target}`.
@@ -706,7 +842,7 @@ impl EpicFriendsClient {
             session.account_id, target_account_id
         );
         let bearer = format!("bearer {}", session.access_token);
-        let _ = self.send_with_retry(Method::POST, &url, &bearer, None, None, 5, on_rate_limit)?;
+        let _ = self.send_with_retry(Method::POST, &url, &bearer, None, None, 10, on_rate_limit)?;
         Ok(())
     }
 }
@@ -754,6 +890,16 @@ mod tests {
             "PSN:PSN_Bro, XBL:XBL_Bro"
         );
         assert_eq!(parsed.friends[1].display_label(), "bbb");
+    }
+
+    #[test]
+    fn throttle_wait_from_epic_body() {
+        let body = r#"{"errorCode":"errors.com.epicgames.common.throttled","errorMessage":"Operation access is limited by throttling policy, please try again in 47 second(s).","messageVars":["47"],"numericErrorCode":1041}"#;
+        assert_eq!(parse_throttle_wait(body), Some(47.0));
+        let msg_only = r#"{"errorMessage":"please try again in 12 second(s)."}"#;
+        assert_eq!(parse_throttle_wait(msg_only), Some(12.0));
+        assert_eq!(parse_throttle_wait("not json"), None);
+        assert_eq!(parse_throttle_wait(r#"{"errorMessage":"nope"}"#), None);
     }
 
     #[test]

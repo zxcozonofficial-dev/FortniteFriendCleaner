@@ -13,7 +13,7 @@ use crate::anim;
 use crate::epic_api::{
     AuthSession, DeviceAuthPrompt, EpicFriendsClient, FriendCategory, FriendEntry, FriendsSummary,
 };
-use crate::storage::{BackupInfo, CleanerStorage, Settings};
+use crate::storage::{BackupInfo, CleanerStorage, SavedLogin, Settings};
 use crate::theme::{self, BG_ELEVATED, BG_OBSIDIAN, BG_ROW_PROTECTED, BG_ROW_SELECTED, BG_SURFACE};
 use crate::updates::{self, UpdateInfo};
 use crate::window_fx;
@@ -319,6 +319,10 @@ impl CleanerApp {
             app.storage.base_dir.display()
         ));
 
+        if std::env::var_os("FFC_PREVIEW").is_none() || !cfg!(debug_assertions) {
+            app.start_saved_login(&cc.egui_ctx);
+        }
+
         if settings.check_updates && !cfg!(debug_assertions) {
             let tx = app.tx.clone();
             let ctx = cc.egui_ctx.clone();
@@ -569,6 +573,7 @@ impl CleanerApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.login_cancel = Some(cancel.clone());
         let client = self.client.clone();
+        let storage = self.storage.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
@@ -606,6 +611,7 @@ impl CleanerApp {
 
                 match client.poll_device_login_once(&prompt.device_code) {
                     Ok(Some(sess)) => {
+                        remember_login(&client, &storage, &sess, &tx);
                         let _ = tx.send(WorkerEvent::LoginSucceeded(sess));
                         ctx.request_repaint();
                         return;
@@ -625,6 +631,66 @@ impl CleanerApp {
                 "Activation code expired. Try again."
             };
             let _ = tx.send(WorkerEvent::LoginFailed(msg.into()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Signs in silently with the credential saved by a previous run, if any.
+    fn start_saved_login(&mut self, ctx: &egui::Context) {
+        let Some(saved) = self.storage.load_login() else {
+            return;
+        };
+        self.login_in_progress = true;
+        self.login_status = "Signing in…".into();
+        let client = self.client.clone();
+        let storage = self.storage.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = match &saved {
+                SavedLogin::DeviceAuth { auth, .. } => client.login_with_device_auth(auth),
+                SavedLogin::Refresh {
+                    display_name,
+                    account_id,
+                    refresh_token,
+                } => client
+                    .refresh_session(&AuthSession {
+                        access_token: String::new(),
+                        refresh_token: refresh_token.clone(),
+                        account_id: account_id.clone(),
+                        display_name: display_name.clone(),
+                        expires_at_unix: 0.0,
+                    })
+                    .inspect(|sess| {
+                        let _ = storage.save_login(&SavedLogin::Refresh {
+                            display_name: sess.display_name.clone(),
+                            account_id: sess.account_id.clone(),
+                            refresh_token: sess.refresh_token.clone(),
+                        });
+                    }),
+            };
+            match result {
+                Ok(sess) => {
+                    let _ = tx.send(WorkerEvent::DeleteLog(
+                        "[AUTH] Restored saved sign-in.".into(),
+                    ));
+                    let _ = tx.send(WorkerEvent::LoginSucceeded(sess));
+                }
+                Err(e) if e.is_auth_rejected() => {
+                    storage.clear_login();
+                    let _ = tx.send(WorkerEvent::DeleteLog(format!(
+                        "[AUTH] Saved sign-in is no longer valid ({e}); it was removed."
+                    )));
+                    let _ = tx.send(WorkerEvent::LoginFailed(
+                        "Saved sign-in expired. Sign in again.".into(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::LoginFailed(format!(
+                        "Couldn't reach Epic: {e}. Saved sign-in kept, press Sign in to retry."
+                    )));
+                }
+            }
             ctx.request_repaint();
         });
     }
@@ -675,9 +741,16 @@ impl CleanerApp {
         if self.is_busy() {
             return;
         }
+        let saved = self.storage.load_login();
+        self.storage.clear_login();
         if let Some(sess) = self.session.take() {
             let client = self.client.clone();
-            thread::spawn(move || client.logout(&sess.access_token));
+            thread::spawn(move || {
+                if let Some(SavedLogin::DeviceAuth { auth, .. }) = saved {
+                    client.delete_device_auth(&sess, &auth.device_id);
+                }
+                client.logout(&sess.access_token);
+            });
         }
         self.summary = None;
         self.selected_ids.clear();
@@ -3321,8 +3394,59 @@ impl eframe::App for CleanerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A refresh-token login rotates its token; keep the newest one for next launch.
+        if let (Some(SavedLogin::Refresh { .. }), Some(sess)) =
+            (self.storage.load_login(), self.session.as_ref())
+        {
+            if !sess.refresh_token.is_empty() {
+                let _ = self.storage.save_login(&SavedLogin::Refresh {
+                    display_name: sess.display_name.clone(),
+                    account_id: sess.account_id.clone(),
+                    refresh_token: sess.refresh_token.clone(),
+                });
+            }
+        }
         if !self.preview_mode && self.settings_dirty_at.is_some() {
             let _ = self.storage.save_settings(&self.settings);
+        }
+    }
+}
+
+/// After a browser sign-in: save a DPAPI-encrypted credential so the next launch signs in silently.
+/// Prefers a device auth (does not expire); falls back to the refresh token.
+fn remember_login(
+    client: &EpicFriendsClient,
+    storage: &CleanerStorage,
+    sess: &AuthSession,
+    tx: &Sender<WorkerEvent>,
+) {
+    let saved = match client.create_device_auth(sess) {
+        Ok(auth) => SavedLogin::DeviceAuth {
+            display_name: sess.display_name.clone(),
+            auth,
+        },
+        Err(e) => {
+            let _ = tx.send(WorkerEvent::DeleteLog(format!(
+                "[AUTH] Device auth unavailable ({e}); remembering the session token instead."
+            )));
+            SavedLogin::Refresh {
+                display_name: sess.display_name.clone(),
+                account_id: sess.account_id.clone(),
+                refresh_token: sess.refresh_token.clone(),
+            }
+        }
+    };
+    match storage.save_login(&saved) {
+        Ok(()) => {
+            let _ = tx.send(WorkerEvent::DeleteLog(
+                "[AUTH] Sign-in saved (encrypted for this Windows user). Sign out to forget it."
+                    .into(),
+            ));
+        }
+        Err(e) => {
+            let _ = tx.send(WorkerEvent::DeleteLog(format!(
+                "[WARN] Could not save sign-in: {e}"
+            )));
         }
     }
 }

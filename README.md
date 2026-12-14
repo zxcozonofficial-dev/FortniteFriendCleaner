@@ -43,7 +43,7 @@ remove hundreds at once while keeping the people you care about.
 - **Restore:** made a mistake? Pick a backup and re-send friend requests to the people you removed.
 - **Polite to Epic's servers:** adjustable delay between requests, automatic back-off on
   `429 Too Many Requests`, token refresh, pause / resume / stop.
-- Remembers your settings and window position; checks GitHub for new versions on launch.
+- Stays signed in between launches, remembers your settings and window position, and checks GitHub for new versions on launch.
 
 <table>
 <tr>
@@ -74,8 +74,8 @@ so read the warning above.**
 | --- | --- |
 | Does it ask for my password? | No. Login happens on Epic's own website using the standard *device code* flow. The app only receives a session token. |
 | Where does my data go? | Only to Epic's servers (`account-public-service-prod.ol.epicgames.com`, `friends-public-service-prod.ol.epicgames.com`) and one anonymous request to GitHub to check for updates. No analytics, no telemetry, no third-party servers. |
-| Is the session token saved? | No. It lives in memory only and is revoked when you click **Sign out**. Closing the app forgets it. |
-| What is stored on disk? | `whitelist.json` (protected account IDs), `settings.json`, and `backups/` (your friend list snapshots and CSV exports). |
+| Is my login saved? | Yes, so you stay signed in between launches. The app asks Epic for a *device auth* credential and stores it in `session.dat`, encrypted with Windows DPAPI: only your Windows user on this PC can decrypt it. **Sign out** deletes the file and revokes the credential at Epic. |
+| What is stored on disk? | `whitelist.json` (protected account IDs), `settings.json`, the encrypted `session.dat`, and `backups/` (your friend list snapshots and CSV exports). |
 | Can I get banned? | The app only removes friends and sends friend requests, the same actions the game offers. Nobody can promise how Epic treats unofficial clients; use the default delay or slower. |
 | Can I verify the `.exe`? | Yes. Releases are built by [GitHub Actions](.github/workflows/release.yml) straight from this source, with a SHA-256 checksum attached. You can also build it yourself (below). |
 
@@ -90,9 +90,11 @@ Next to the `.exe` (portable mode). If that folder is not writable, for example 
 `Program Files`, the app uses `%APPDATA%\FortniteFriendCleaner` instead. The **Backups**
 button opens the right folder.
 
-**It says "429 rate limit" in the log.**
-Epic is asking the app to slow down. It waits and retries on its own. Raise the delay if it
-happens a lot. Restore always waits at least 600 ms between friend requests.
+**It says "429 rate limit" every few dozen removals.**
+That is Epic's own limit per account, enforced on their servers; no client can skip it.
+The app waits exactly as long as Epic asks (or backs off if Epic gives no time) and then
+continues by itself, so you can leave a big run unattended. Restore always waits at least
+600 ms between friend requests.
 
 **Login stopped working.**
 Epic probably changed or disabled the internal client this app relies on. Check

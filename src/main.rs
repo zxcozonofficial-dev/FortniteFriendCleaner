@@ -4,6 +4,7 @@ mod anim;
 mod epic_api;
 #[cfg(debug_assertions)]
 mod preview;
+mod secure_store;
 mod single_instance;
 mod storage;
 mod theme;

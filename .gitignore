@@ -6,3 +6,4 @@ HANDOFF.md
 *.tmp
 settings.json
 /dist/
+session.dat

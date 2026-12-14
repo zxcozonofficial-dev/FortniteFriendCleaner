@@ -6,7 +6,24 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use crate::epic_api::FriendEntry;
+use crate::epic_api::{DeviceAuth, FriendEntry};
+
+/// What is remembered between launches to sign in again without the browser.
+/// Stored DPAPI-encrypted in `session.dat`; never written in plain text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedLogin {
+    DeviceAuth {
+        display_name: String,
+        auth: DeviceAuth,
+    },
+    /// Fallback when Epic refuses to create a device auth: works until the refresh token expires.
+    Refresh {
+        display_name: String,
+        account_id: String,
+        refresh_token: String,
+    },
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WhitelistFile {
@@ -95,6 +112,7 @@ pub struct CleanerStorage {
     pub whitelist_path: PathBuf,
     pub backups_dir: PathBuf,
     pub settings_path: PathBuf,
+    pub session_path: PathBuf,
 }
 
 impl CleanerStorage {
@@ -102,12 +120,35 @@ impl CleanerStorage {
         let whitelist_path = base_dir.join("whitelist.json");
         let backups_dir = base_dir.join("backups");
         let settings_path = base_dir.join("settings.json");
+        let session_path = base_dir.join("session.dat");
         Self {
             base_dir,
             whitelist_path,
             backups_dir,
             settings_path,
+            session_path,
         }
+    }
+
+    pub fn load_login(&self) -> Option<SavedLogin> {
+        let cipher = fs::read(&self.session_path).ok()?;
+        let plain = crate::secure_store::unprotect(&cipher)?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    pub fn save_login(&self, login: &SavedLogin) -> io::Result<()> {
+        fs::create_dir_all(&self.base_dir)?;
+        let plain =
+            serde_json::to_vec(login).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let cipher = crate::secure_store::protect(&plain)
+            .ok_or_else(|| io::Error::other("DPAPI encryption failed"))?;
+        let tmp = self.session_path.with_extension("dat.tmp");
+        fs::write(&tmp, cipher)?;
+        fs::rename(&tmp, &self.session_path)
+    }
+
+    pub fn clear_login(&self) {
+        let _ = fs::remove_file(&self.session_path);
     }
 
     pub fn load_settings(&self) -> Settings {
@@ -376,6 +417,25 @@ mod tests {
         assert_eq!(reloaded.delay_ms, 777);
         assert_eq!(reloaded.window_size, Some([1000.0, 700.0]));
         assert!(!reloaded.dry_run);
+
+        assert!(st.load_login().is_none());
+        let login = SavedLogin::DeviceAuth {
+            display_name: "Owner".into(),
+            auth: DeviceAuth {
+                account_id: "me".into(),
+                device_id: "dev".into(),
+                secret: "s3cr3t-token".into(),
+            },
+        };
+        st.save_login(&login).unwrap();
+        let raw = fs::read(&st.session_path).unwrap();
+        assert!(!raw.windows(12).any(|w| w == b"s3cr3t-token"));
+        match st.load_login() {
+            Some(SavedLogin::DeviceAuth { auth, .. }) => assert_eq!(auth.secret, "s3cr3t-token"),
+            other => panic!("unexpected {other:?}"),
+        }
+        st.clear_login();
+        assert!(st.load_login().is_none());
 
         let cp = st.export_csv(&[entry], &ids, true).unwrap();
         let csv_text = fs::read_to_string(&cp).unwrap();
