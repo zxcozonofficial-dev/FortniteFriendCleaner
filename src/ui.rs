@@ -419,6 +419,20 @@ impl CleanerApp {
         }
     }
 
+    /// A refresh-token sign-in gets a brand-new refresh token on every refresh, which quietly
+    /// invalidates the previous one. Every friend operation refreshes the token mid-flight, so
+    /// save the newest one to disk the moment it comes back — not only on a clean exit. Otherwise
+    /// a crash or a force-close leaves the already-dead previous token on disk and the next launch
+    /// has to sign in again.
+    fn persist_refresh(&self) {
+        if self.preview_mode {
+            return;
+        }
+        if let Some(sess) = self.session.as_ref() {
+            persist_refresh_token(&self.storage, sess);
+        }
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = Some((
             msg.into(),
@@ -716,12 +730,16 @@ impl CleanerApp {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let storage = self.storage.clone();
 
         thread::spawn(move || {
             let res = client.fetch_friends_summary(&mut sess, |msg| {
                 let _ = tx.send(WorkerEvent::LoadProgress(msg));
                 ctx.request_repaint();
             });
+            // The fetch may have rotated the refresh token before failing; save it now so a
+            // failed load never leaves a dead token on disk.
+            persist_refresh_token(&storage, &sess);
             match res {
                 Ok(summary) => {
                     let _ = tx.send(WorkerEvent::LoadSucceeded {
@@ -976,6 +994,7 @@ impl CleanerApp {
                     self.delete_paused = None;
                     self.delete_paused_ui = false;
                     self.session = Some(session);
+                    self.persist_refresh();
                     let tag = if stopped_early {
                         "Restore stopped"
                     } else {
@@ -1009,6 +1028,7 @@ impl CleanerApp {
                         sess.display_name, sess.account_id
                     ));
                     self.session = Some(sess);
+                    self.persist_refresh();
                     self.start_load_friends(ctx);
                 }
                 WorkerEvent::LoginFailed(reason) => {
@@ -1026,6 +1046,7 @@ impl CleanerApp {
                 WorkerEvent::LoadSucceeded { summary, session } => {
                     self.loading_friends = false;
                     self.session = Some(session);
+                    self.persist_refresh();
                     self.selected_ids.clear();
                     self.progress_frac = 1.0;
                     self.progress_text = "List loaded".into();
@@ -1092,6 +1113,7 @@ impl CleanerApp {
                     self.delete_paused = None;
                     self.delete_paused_ui = false;
                     self.session = Some(session);
+                    self.persist_refresh();
                     let tag = if stopped_early {
                         "Stopped"
                     } else {
@@ -3409,6 +3431,30 @@ impl eframe::App for CleanerApp {
         if !self.preview_mode && self.settings_dirty_at.is_some() {
             let _ = self.storage.save_settings(&self.settings);
         }
+    }
+}
+
+/// Saves the session's current refresh token when the stored sign-in is a refresh-token one and
+/// the token has actually changed. A no-op for device-auth sign-ins (which don't rotate). Each
+/// refresh invalidates the previous token, so this must run right after every refresh.
+fn persist_refresh_token(storage: &CleanerStorage, sess: &AuthSession) {
+    let Some(SavedLogin::Refresh {
+        account_id,
+        refresh_token,
+        ..
+    }) = storage.load_login()
+    else {
+        return;
+    };
+    if account_id == sess.account_id
+        && !sess.refresh_token.is_empty()
+        && refresh_token != sess.refresh_token
+    {
+        let _ = storage.save_login(&SavedLogin::Refresh {
+            display_name: sess.display_name.clone(),
+            account_id: sess.account_id.clone(),
+            refresh_token: sess.refresh_token.clone(),
+        });
     }
 }
 
